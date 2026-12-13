@@ -43,6 +43,8 @@ if (useTransactionPooler && (
 }
 
 const caContent = process.env.SUPABASE_DB_CA_CERT_CONTENT
+  ?.trim()
+  .replace(/^(['"])([\s\S]*)\1$/, '$2')
   ?.replace(/\\n/g, '\n')
   .trim();
 if (!caContent) {
