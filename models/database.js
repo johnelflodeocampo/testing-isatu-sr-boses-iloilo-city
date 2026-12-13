@@ -42,7 +42,9 @@ if (useTransactionPooler && (
   );
 }
 
-const caContent = process.env.SUPABASE_DB_CA_CERT_CONTENT?.trim();
+const caContent = process.env.SUPABASE_DB_CA_CERT_CONTENT
+  ?.replace(/\\n/g, '\n')
+  .trim();
 if (!caContent) {
   throw new Error('Set SUPABASE_DB_CA_CERT_CONTENT to the Supabase database CA PEM.');
 }
@@ -53,6 +55,10 @@ if (
   throw new Error('SUPABASE_DB_CA_CERT_CONTENT must contain a PEM certificate.');
 }
 const ssl = { ca: caContent, rejectUnauthorized: true };
+const poolConnectionUrl = new URL(databaseUrl);
+for (const parameter of ['ssl', 'sslmode', 'sslcert', 'sslkey', 'sslrootcert']) {
+  poolConnectionUrl.searchParams.delete(parameter);
+}
 
 const maxPoolSize = Number(process.env.DB_POOL_MAX || (process.env.VERCEL ? 1 : 2));
 if (!Number.isInteger(maxPoolSize) || maxPoolSize < 1 || maxPoolSize > 20) {
@@ -60,7 +66,7 @@ if (!Number.isInteger(maxPoolSize) || maxPoolSize < 1 || maxPoolSize > 20) {
 }
 
 const poolOptions = {
-  connectionString: databaseUrl,
+  connectionString: poolConnectionUrl.toString(),
   ssl,
   max: maxPoolSize,
   idleTimeoutMillis: 5000,
