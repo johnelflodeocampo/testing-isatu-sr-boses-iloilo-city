@@ -124,6 +124,7 @@ app.use((request, response, next) => {
       route,
       status,
       durationMs,
+      ...(response.locals.errorCode ? { errorCode: response.locals.errorCode } : {}),
     });
     if (status >= 500) console.error(log);
     else console.log(log);
@@ -534,6 +535,9 @@ app.use((error, request, response, next) => {
     : Number.isInteger(error.status) && error.status >= 400 && error.status <= 599
       ? error.status
       : 500;
+  response.locals.errorCode = typeof error.code === 'string' && /^[A-Z0-9_]+$/.test(error.code)
+    ? error.code
+    : error.name;
   if (status >= 500) console.error('Request failed:', error.message);
   const requestPath = request.path.toLowerCase();
   if (requestPath === '/api' || requestPath.startsWith('/api/')) {
