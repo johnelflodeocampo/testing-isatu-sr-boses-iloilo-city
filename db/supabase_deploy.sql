@@ -2053,6 +2053,47 @@ GRANT EXECUTE ON FUNCTION public.superadmin_list_admins(TEXT) TO boses_app;
 GRANT EXECUTE ON FUNCTION public.superadmin_manage_admin(TEXT, TEXT, TEXT, TEXT, TEXT) TO boses_app;
 GRANT EXECUTE ON FUNCTION public.superadmin_list_admins_v2(TEXT) TO boses_app;
 GRANT EXECUTE ON FUNCTION public.superadmin_manage_admin_v2(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT) TO boses_app;
+CREATE POLICY boses_app_insights_access
+    ON public.insights
+    FOR ALL
+    TO boses_app
+    USING (true)
+    WITH CHECK (true);
+CREATE POLICY boses_app_insight_messages_access
+    ON public.insight_messages
+    FOR ALL
+    TO boses_app
+    USING (true)
+    WITH CHECK (true);
+CREATE POLICY boses_app_portal_insights_access
+    ON public.portal_insights
+    FOR ALL
+    TO boses_app
+    USING (true)
+    WITH CHECK (true);
+CREATE POLICY boses_app_concern_assignments_access
+    ON public.concern_assignments
+    FOR ALL
+    TO boses_app
+    USING (true)
+    WITH CHECK (true);
+CREATE POLICY boses_app_admins_read_access
+    ON public.admins
+    FOR SELECT
+    TO boses_app
+    USING (true);
+CREATE POLICY boses_app_restricted_message_identities_access
+    ON public.restricted_message_identities
+    FOR ALL
+    TO boses_app
+    USING (true)
+    WITH CHECK (true);
+CREATE POLICY boses_app_notifications_access
+    ON public.notifications
+    FOR ALL
+    TO boses_app
+    USING (true)
+    WITH CHECK (true);
 REVOKE ALL PRIVILEGES ON TABLE
     public.admins,
     public.insights,

@@ -8,7 +8,7 @@ Use the PostgreSQL connection URI from Supabase **Dashboard → Connect**. The p
 
 - For a new Supabase database, apply `db/supabase_deploy.sql` as the database owner. It creates the schema, grants, indexes, rate-limit and privacy-notice tables. The SQL intentionally stops if BOSES tables already exist; do not run it against an existing installation.
 - This checkout does not include a general schema upgrade path for existing BOSES databases. Apply only the specifically documented migration below when applicable; otherwise prepare and review an upgrade migration rather than rerunning the fresh-install SQL.
-- For an existing installation that needs Portal Insight conversations in the inbox, apply `db/migrations/20261213_portal_insight_inbox.sql` as the database owner. It grants the server-only `boses_app` role access to the Portal Insight message table; it does not grant access to browser-facing roles.
+- For an existing installation that needs inbox access with row-level security enabled, apply `db/migrations/20261213_portal_insight_inbox.sql` as the database owner. It adds policies for the server-only `boses_app` role on inbox tables and grants Portal Insight message operations; browser-facing roles remain denied.
 
 Use `.env` for local settings. `.env.vercel` is a Git-safe sample template containing placeholders, not working credentials. Replace its database placeholder with the Supabase **Transaction Pooler** URI from **Dashboard → Connect**, port `6543`, and username `boses_app.<project-ref>`. Do not use the Session Pooler for Vercel because each warm function instance holds its own session. Keep the Vercel function region near the Supabase database region where possible.
 
