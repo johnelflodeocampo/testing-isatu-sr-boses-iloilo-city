@@ -1,0 +1,533 @@
+const API_SECRET = 'e5a57921f9a84ed40b663ea1a555e6dc4f80c0f22af7c70daf3ec4ac0e11faf0';
+const MAX_CLOCK_SKEW_SECONDS = 300;
+const MAX_RECIPIENTS = 100;
+const ISATU_EMAIL_PATTERN = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@(students\.)?isatu\.edu\.ph$/i;
+
+function doGet() {
+  return jsonResponse({
+    ok: true,
+    service: 'ISAT U Student Republic BOSES email API',
+  });
+}
+
+function doPost(event) {
+  let request;
+  try {
+    if (!event || !event.postData || typeof event.postData.contents !== 'string'
+      || event.postData.contents.length > 20000) {
+      return jsonResponse({ ok: false, error: 'Invalid request body.' });
+    }
+
+    try {
+      request = JSON.parse(event.postData.contents);
+    } catch {
+      return jsonResponse({ ok: false, error: 'Invalid JSON request.' });
+    }
+
+    const authResult = verifyRequest(request, API_SECRET.trim());
+    if (!authResult.ok) {
+      return jsonResponse({ ok: false, error: `Unauthorized: ${authResult.reason}` });
+    }
+
+    let payload;
+    if (request.payload !== undefined) {
+      if (typeof request.payload === 'string') {
+        try {
+          payload = JSON.parse(request.payload);
+        } catch {
+          return jsonResponse({ ok: false, error: 'Invalid email payload JSON.' });
+        }
+      } else if (request.payload && typeof request.payload === 'object' && !Array.isArray(request.payload)) {
+        payload = request.payload;
+      } else {
+        return jsonResponse({ ok: false, error: 'Invalid email payload format.' });
+      }
+    } else {
+      payload = request;
+    }
+
+    if (!isValidPayload(payload)) {
+      return jsonResponse({ ok: false, error: 'Invalid email payload.' });
+    }
+    if (payload.event === 'auth_check') {
+      return jsonResponse({ ok: true, authorized: true });
+    }
+
+    const recipients = payload.event === 'login_otp' || payload.event === 'test_email'
+      ? [payload.email.trim().toLowerCase()]
+      : Array.from(new Set(payload.recipients.map((email) => email.trim().toLowerCase())));
+
+    if (MailApp.getRemainingDailyQuota() < recipients.length) {
+      return jsonResponse({ ok: false, error: 'Email quota is insufficient.' });
+    }
+
+    if (typeof request.nonce === 'string' && request.nonce.length > 0) {
+      const cache = CacheService.getScriptCache();
+      const nonceKey = `gas-email:${request.nonce}`;
+      const lock = LockService.getScriptLock();
+      lock.waitLock(5000);
+      try {
+        if (cache.get(nonceKey)) {
+          return jsonResponse({ ok: false, error: 'Request has already been processed.' });
+        }
+        cache.put(nonceKey, '1', MAX_CLOCK_SKEW_SECONDS);
+      } finally {
+        lock.releaseLock();
+      }
+    }
+
+    const message = payload.event === 'login_otp'
+      ? getLoginOtpMessage(payload)
+      : payload.event === 'test_email'
+        ? getTestEmailMessage()
+        : getEmailMessage(payload);
+
+    recipients.forEach((recipient) => {
+      MailApp.sendEmail({
+        to: recipient,
+        subject: message.subject,
+        body: message.body,
+        htmlBody: message.htmlBody,
+        name: 'ISAT U Student Republic BOSES',
+      });
+    });
+
+    return jsonResponse({ ok: true, sent: recipients.length });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    console.error('GAS email delivery failed:', detail);
+    return jsonResponse({ ok: false, error: `Email could not be sent: ${detail}` });
+  }
+}
+
+function verifyRequest(request, secret) {
+  if (!request || typeof request !== 'object' || Array.isArray(request)) {
+    return { ok: false, reason: 'Empty request object.' };
+  }
+
+  if (typeof request.secret !== 'string' || request.secret.trim().length === 0) {
+    return { ok: false, reason: 'Missing secret field in request.' };
+  }
+
+  if (!constantTimeEqual(request.secret.trim().toLowerCase(), secret.toLowerCase())) {
+    return { ok: false, reason: 'API secret does not match.' };
+  }
+
+  if (request.timestamp !== undefined) {
+    if (typeof request.timestamp !== 'string' || !/^\d{10}$/.test(request.timestamp)) {
+      return { ok: false, reason: 'Invalid timestamp format.' };
+    }
+    const timestamp = Number(request.timestamp);
+    if (Math.abs(Math.floor(Date.now() / 1000) - timestamp) > MAX_CLOCK_SKEW_SECONDS) {
+      return { ok: false, reason: 'Timestamp outside 300s clock skew.' };
+    }
+  }
+
+  if (request.nonce !== undefined) {
+    if (typeof request.nonce !== 'string' || !/^[0-9a-f]{32}$/i.test(request.nonce)) {
+      return { ok: false, reason: 'Invalid nonce format.' };
+    }
+  }
+
+  return { ok: true };
+}
+
+function isValidPayload(payload) {
+  if (!payload
+    || typeof payload !== 'object'
+    || Array.isArray(payload)
+    || !['auth_check', 'login_otp', 'test_email', 'new_submission', 'assignment', 'new_message'].includes(payload.event)) {
+    return false;
+  }
+  if (payload.event === 'auth_check') return true;
+  if (payload.event === 'test_email') {
+    return typeof payload.email === 'string'
+      && ISATU_EMAIL_PATTERN.test(payload.email.trim());
+  }
+  if (payload.event === 'login_otp') {
+    return typeof payload.email === 'string'
+      && ISATU_EMAIL_PATTERN.test(payload.email.trim())
+      && typeof payload.otp === 'string'
+      && /^\d{6}$/.test(payload.otp.trim());
+  }
+  if (!['new_submission', 'assignment', 'new_message'].includes(payload.event)
+    || !['concern', 'feedback'].includes(payload.reportType)
+    || typeof payload.trackingId !== 'string'
+    || !/^BOSES-[A-F0-9]{8}$/i.test(payload.trackingId.trim())
+    || !Array.isArray(payload.recipients)
+    || payload.recipients.length === 0
+    || payload.recipients.length > MAX_RECIPIENTS
+    || payload.recipients.some((email) =>
+      typeof email !== 'string' || !ISATU_EMAIL_PATTERN.test(email.trim()))) {
+    return false;
+  }
+
+  return payload.event !== 'assignment'
+    || payload.reportType === 'concern';
+}
+
+function getLoginOtpMessage(payload) {
+  const otp = payload.otp.trim();
+  const safeOtp = escapeHtml(otp);
+
+  const innerHtml = `
+    <p style="margin:0 0 12px;font-size:15px;line-height:1.6;color:#0F172A;">
+      Good day,
+    </p>
+    <p style="margin:0 0 20px;font-size:14px;line-height:1.65;color:#475569;">
+      Use the one-time email code below to complete your sign-in to <strong style="color:#0F172A;">ISAT U BOSES</strong>. Once signed in, you can choose whether each report is submitted anonymously or with your name.
+    </p>
+
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin:0 0 20px;background-color:#F8FAFC;border:1px solid #E2E8F0;border-radius:12px;">
+      <tr>
+        <td align="center" style="padding:24px 16px;">
+          <div style="font-size:11px;font-weight:700;letter-spacing:1.3px;text-transform:uppercase;color:#64748B;margin-bottom:10px;">
+            One-Time Email Code
+          </div>
+          <div style="display:inline-block;background-color:#FFFFFF;border:1.5px solid #CBD5E1;border-radius:10px;padding:12px 24px;font-family:'Courier New',Courier,monospace;font-size:32px;font-weight:800;letter-spacing:8px;color:#0B2545;padding-left:32px;">
+            ${safeOtp}
+          </div>
+          <div style="margin-top:12px;">
+            <span style="display:inline-block;padding:4px 10px;border-radius:999px;background-color:#FEF9C3;border:1px solid #FDE047;font-size:11px;font-weight:700;color:#854D0E;">
+              Expires in 10 minutes
+            </span>
+          </div>
+        </td>
+      </tr>
+    </table>
+
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin:0;background-color:#FEFCE8;border:1px solid #FDE047;border-left:4px solid #F1C40F;border-radius:10px;">
+      <tr>
+        <td style="padding:14px 16px;font-size:13px;line-height:1.55;color:#713F12;">
+          <strong style="display:block;color:#0F172A;margin-bottom:2px;">Verified email access</strong>
+          Never share this code with anyone, including Student Republic officers or university personnel. If you did not request this code, you can safely disregard this message.
+        </td>
+      </tr>
+    </table>
+  `;
+
+  return {
+    subject: `ISAT U BOSES | ${otp} is your one-time sign-in code`,
+    body: [
+      'ILOILO SCIENCE AND TECHNOLOGY UNIVERSITY',
+      'STUDENT REPUBLIC — ILOILO CITY CAMPUS',
+      'ISAT U Student Republic BOSES — Your voice matters.',
+      '------------------------------------------------------------------------',
+      '',
+      `Your ISAT U BOSES one-time sign-in code is: ${otp}`,
+      '',
+      'This code will expire in 10 minutes.',
+      'VERIFIED EMAIL ACCESS: Never share this code with anyone. If you did not request this sign-in, you can safely ignore this email.',
+      '',
+      '------------------------------------------------------------------------',
+      '© 2026 Iloilo Science and Technology University - Student Republic. All Rights Reserved.',
+    ].join('\n'),
+    htmlBody: buildOfficialEmailShell({
+      eyebrow: 'Verified Email Access',
+      heading: 'Sign in with your email code',
+      subtitle: 'Your voice matters. Complete your ISAT U student portal verification.',
+      contentHtml: innerHtml,
+    }),
+  };
+}
+
+function getTestEmailMessage() {
+  const timestamp = Utilities.formatDate(new Date(), 'Asia/Manila', 'MMMM dd, yyyy • hh:mm a z');
+  const safeTimestamp = escapeHtml(timestamp);
+
+  const innerHtml = `
+    <p style="margin:0 0 12px;font-size:15px;line-height:1.6;color:#0F172A;">
+      Good day,
+    </p>
+    <p style="margin:0 0 20px;font-size:14px;line-height:1.65;color:#475569;">
+      This diagnostic notice confirms that automated email notifications for <strong style="color:#0F172A;">ISAT U Student Republic BOSES</strong> are active and properly connected.
+    </p>
+
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin:0;background-color:#F8FAFC;border:1px solid #E2E8F0;border-radius:12px;">
+      <tr>
+        <td style="padding:18px 20px;">
+          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="font-size:13px;color:#334155;">
+            <tr>
+              <td style="padding:6px 0;color:#64748B;width:130px;">Delivery Status</td>
+              <td style="padding:6px 0;">
+                <span style="display:inline-block;padding:3px 10px;border-radius:999px;background-color:#ECFDF5;border:1px solid #A7F3D0;font-size:11px;font-weight:700;color:#047857;">
+                  Active &amp; Operational
+                </span>
+              </td>
+            </tr>
+            <tr>
+              <td style="padding:6px 0;color:#64748B;border-top:1px solid #E2E8F0;">Portal</td>
+              <td style="padding:6px 0;font-weight:600;color:#0F172A;border-top:1px solid #E2E8F0;">ISAT U BOSES (Iloilo City Campus)</td>
+            </tr>
+            <tr>
+              <td style="padding:6px 0;color:#64748B;border-top:1px solid #E2E8F0;">Checked At</td>
+              <td style="padding:6px 0;color:#0F172A;border-top:1px solid #E2E8F0;">${safeTimestamp}</td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+  `;
+
+  return {
+    subject: 'ISAT U BOSES | System email delivery verified',
+    body: [
+      'ILOILO SCIENCE AND TECHNOLOGY UNIVERSITY',
+      'STUDENT REPUBLIC — ILOILO CITY CAMPUS',
+      'ISAT U Student Republic BOSES',
+      '------------------------------------------------------------------------',
+      '',
+      'This diagnostic notice confirms that the ISAT U BOSES automated email delivery service is configured and operational.',
+      `Timestamp: ${timestamp}`,
+      '',
+      '------------------------------------------------------------------------',
+      '© 2026 Iloilo Science and Technology University - Student Republic. All Rights Reserved.',
+    ].join('\n'),
+    htmlBody: buildOfficialEmailShell({
+      eyebrow: 'System Diagnostic',
+      heading: 'Email delivery verified',
+      subtitle: 'Automated notifications for the ISAT U BOSES portal are online.',
+      contentHtml: innerHtml,
+    }),
+  };
+}
+
+function getEmailMessage(payload) {
+  const isConcern = payload.reportType === 'concern';
+  const reportTypeLabel = isConcern ? 'Student Concern' : 'Student Feedback';
+  const reportTypeLower = isConcern ? 'concern' : 'feedback';
+  const trackingId = payload.trackingId.trim().toUpperCase();
+
+  let subjectTitle;
+  let eyebrowText;
+  let heading;
+  let leadText;
+  let statusLabel;
+  let statusBg;
+  let statusBorder;
+  let statusColor;
+
+  if (payload.event === 'new_submission') {
+    subjectTitle = `New ${reportTypeLabel}`;
+    eyebrowText = 'New Report Logged';
+    heading = `New ${reportTypeLower} submitted`;
+    leadText = `A new ${reportTypeLower} has been submitted in ISAT U BOSES and is ready for Student Republic review.`;
+    statusLabel = 'Pending';
+    statusBg = '#FEF9C3';
+    statusBorder = '#FDE047';
+    statusColor = '#854D0E';
+  } else if (payload.event === 'assignment') {
+    subjectTitle = 'Concern Assigned';
+    eyebrowText = 'Officer Assignment';
+    heading = 'Concern assigned for review';
+    leadText = 'A student concern has been assigned or updated for your handling in the ISAT U BOSES Officer Console.';
+    statusLabel = 'In review';
+    statusBg = '#EFF6FF';
+    statusBorder = '#BFDBFE';
+    statusColor = '#1D4ED8';
+  } else {
+    subjectTitle = 'New Inbox Reply';
+    eyebrowText = 'Report Inbox';
+    heading = 'New message on a report';
+    leadText = `A new reply was posted in the report inbox for an active ${reportTypeLower} thread.`;
+    statusLabel = 'Updated';
+    statusBg = '#ECFDF5';
+    statusBorder = '#A7F3D0';
+    statusColor = '#047857';
+  }
+
+  const safeTrackingId = escapeHtml(trackingId);
+  const safeCategory = escapeHtml(reportTypeLabel);
+  const safeStatus = escapeHtml(statusLabel);
+
+  const innerHtml = `
+    <p style="margin:0 0 12px;font-size:15px;line-height:1.6;color:#0F172A;">
+      Good day, Officer,
+    </p>
+    <p style="margin:0 0 20px;font-size:14px;line-height:1.65;color:#475569;">
+      ${escapeHtml(leadText)}
+    </p>
+
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin:0 0 20px;background-color:#F8FAFC;border:1px solid #E2E8F0;border-radius:12px;">
+      <tr>
+        <td style="padding:18px 20px;">
+          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="font-size:13px;">
+            <tr>
+              <td style="padding:7px 0;color:#64748B;width:130px;">Tracking ID</td>
+              <td style="padding:7px 0;">
+                <span style="display:inline-block;font-family:'Courier New',Courier,monospace;font-weight:800;font-size:14px;color:#0B2545;background-color:#FFFFFF;border:1px solid #CBD5E1;padding:4px 10px;border-radius:6px;">
+                  ${safeTrackingId}
+                </span>
+              </td>
+            </tr>
+            <tr>
+              <td style="padding:7px 0;color:#64748B;border-top:1px solid #E2E8F0;">Report Type</td>
+              <td style="padding:7px 0;font-weight:600;color:#0F172A;border-top:1px solid #E2E8F0;">${safeCategory}</td>
+            </tr>
+            <tr>
+              <td style="padding:7px 0;color:#64748B;border-top:1px solid #E2E8F0;">Status</td>
+              <td style="padding:7px 0;border-top:1px solid #E2E8F0;">
+                <span style="display:inline-block;padding:3px 10px;border-radius:999px;background-color:${statusBg};border:1px solid ${statusBorder};font-size:11px;font-weight:700;color:${statusColor};">
+                  ${safeStatus}
+                </span>
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin:0;background-color:#F8FAFC;border:1px solid #E2E8F0;border-left:4px solid #0B2545;border-radius:10px;">
+      <tr>
+        <td style="padding:14px 16px;font-size:13px;line-height:1.55;color:#475569;">
+          <strong style="display:block;color:#0F172A;margin-bottom:2px;">Privacy &amp; confidentiality</strong>
+          To protect student anonymity and report details, message contents are never sent via email. Sign in to the <strong style="color:#0F172A;">ISAT U BOSES Officer Console</strong> with your official university email to view and respond.
+        </td>
+      </tr>
+    </table>
+  `;
+
+  return {
+    subject: `ISAT U BOSES | ${subjectTitle} [${trackingId}]`,
+    body: [
+      'ILOILO SCIENCE AND TECHNOLOGY UNIVERSITY',
+      'STUDENT REPUBLIC — ILOILO CITY CAMPUS',
+      'ISAT U Student Republic BOSES — Your voice matters.',
+      '------------------------------------------------------------------------',
+      '',
+      'Good day, Officer,',
+      '',
+      leadText,
+      '',
+      `Tracking ID : ${trackingId}`,
+      `Report Type : ${reportTypeLabel}`,
+      `Status      : ${statusLabel}`,
+      '',
+      'PRIVACY & CONFIDENTIALITY: Report and message contents are not included in email notifications. Sign in to the ISAT U BOSES Officer Console to review.',
+      '',
+      '------------------------------------------------------------------------',
+      '© 2026 Iloilo Science and Technology University - Student Republic. All Rights Reserved.',
+    ].join('\n'),
+    htmlBody: buildOfficialEmailShell({
+      eyebrow: eyebrowText,
+      heading: heading,
+      subtitle: 'ISAT U Student Republic BOSES · Report Tracker & Inbox',
+      contentHtml: innerHtml,
+    }),
+  };
+}
+
+function buildOfficialEmailShell({ eyebrow, heading, subtitle, contentHtml }) {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#f1c40f">
+  <title>ISAT U BOSES | Official Notification</title>
+</head>
+<body style="margin:0;padding:0;background-color:#F4F6F9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased;color:#0F172A;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#F4F6F9;padding:32px 12px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="600" cellspacing="0" cellpadding="0" style="max-width:600px;width:100%;background-color:#FFFFFF;border-radius:14px;overflow:hidden;border:1px solid #E2E8F0;">
+          <!-- Signature ISAT U Theme Gold Bar (#f1c40f) -->
+          <tr>
+            <td style="height:5px;background-color:#F1C40F;font-size:0;line-height:0;">&nbsp;</td>
+          </tr>
+
+          <!-- Site Header Alignment with ISATU & SR Logos -->
+          <tr>
+            <td style="background-color:#0B2545;padding:22px 28px;">
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+                <tr>
+                  <td width="42" valign="middle" style="padding-right:8px;">
+                    <img src="https://raw.githubusercontent.com/isatu-studentrepublic-iloilocity/image-logo-embedded/refs/heads/main/isatu_logo.png" alt="ISATU Logo" width="42" height="42" style="display:block;width:42px;height:42px;border:0;outline:none;text-decoration:none;border-radius:50%;">
+                  </td>
+                  <td width="42" valign="middle" style="padding-right:14px;">
+                    <img src="https://raw.githubusercontent.com/isatu-studentrepublic-iloilocity/image-logo-embedded/refs/heads/main/sr_logo.png" alt="Student Republic Logo" width="42" height="42" style="display:block;width:42px;height:42px;border:0;outline:none;text-decoration:none;border-radius:50%;">
+                  </td>
+                  <td valign="middle">
+                    <div style="font-size:15px;font-weight:700;color:#FFFFFF;line-height:1.25;">
+                      Iloilo Science and Technology University
+                    </div>
+                    <div style="font-size:10px;font-weight:700;letter-spacing:1.1px;text-transform:uppercase;color:#F1C40F;margin-top:3px;">
+                      STUDENT REPUBLIC &mdash; ILOILO CITY CAMPUS
+                    </div>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+
+          <!-- Hero / Eyebrow Section -->
+          <tr>
+            <td style="padding:28px 28px 0;">
+              <div style="font-size:11px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;color:#9A6700;margin-bottom:8px;">
+                ISAT U Student Republic BOSES &bull; ${escapeHtml(eyebrow)}
+              </div>
+              <h1 style="margin:0 0 6px;font-size:22px;font-weight:800;letter-spacing:-0.3px;color:#0F172A;line-height:1.25;">
+                ${escapeHtml(heading)}
+              </h1>
+              <p style="margin:0;font-size:13px;color:#64748B;line-height:1.5;">
+                ${escapeHtml(subtitle)}
+              </p>
+              <div style="height:1px;background-color:#E2E8F0;margin-top:20px;"></div>
+            </td>
+          </tr>
+
+          <!-- Body Content -->
+          <tr>
+            <td style="padding:22px 28px 28px;">
+              ${contentHtml}
+            </td>
+          </tr>
+
+          <!-- Site Footer Alignment -->
+          <tr>
+            <td style="background-color:#F8FAFC;border-top:1px solid #E2E8F0;padding:22px 28px;">
+              <div style="font-size:13px;font-weight:800;letter-spacing:0.3px;color:#0B2545;margin-bottom:3px;">
+                ISATU SR BOSES
+              </div>
+              <div style="font-size:12px;color:#475569;line-height:1.5;margin-bottom:10px;">
+                Iloilo Science and Technology University &middot; Student Republic &middot; Iloilo City Campus<br>
+                Burgos St., La Paz, Iloilo City, Philippines &middot;
+                <a href="mailto:studentrepublic@isatu.edu.ph" style="color:#0B2545;font-weight:600;text-decoration:none;">studentrepublic@isatu.edu.ph</a>
+              </div>
+              <div style="font-size:11px;color:#94A3B8;line-height:1.5;">
+                This is an automated message from the ISAT U BOSES portal. Please do not reply directly.<br>
+                &copy; 2026 Iloilo Science and Technology University - Student Republic. All Rights Reserved.
+              </div>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+}
+
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function constantTimeEqual(first, second) {
+  if (first.length !== second.length) return false;
+  let difference = 0;
+  for (let index = 0; index < first.length; index += 1) {
+    difference |= first.charCodeAt(index) ^ second.charCodeAt(index);
+  }
+  return difference === 0;
+}
+
+function jsonResponse(result) {
+  return ContentService
+    .createTextOutput(JSON.stringify(result))
+    .setMimeType(ContentService.MimeType.JSON);
+}
