@@ -272,7 +272,6 @@ module.exports = function createController(dependencies) {
                   kind, title, body, link, is_read, created_at
            FROM public.notifications
            WHERE recipient_type = 'member' AND recipient_key = $1
-             AND NOT (kind = 'new_message' AND portal_insight_id IS NOT NULL)
            ORDER BY created_at DESC
            LIMIT 30`,
           [memberRecipient],
@@ -289,7 +288,6 @@ module.exports = function createController(dependencies) {
            FROM public.notifications
            WHERE recipient_type = 'officer'
              AND recipient_key IN ('all_officers', $1)
-             AND NOT (kind = 'new_message' AND portal_insight_id IS NOT NULL)
            ORDER BY created_at DESC
            LIMIT 30`,
           [session.email],

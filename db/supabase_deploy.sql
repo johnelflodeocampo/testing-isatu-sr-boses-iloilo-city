@@ -1674,6 +1674,12 @@ REVOKE ALL ON TABLE public.site_privacy_notice FROM PUBLIC, anon, authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.site_privacy_notice TO boses_app;
 REVOKE ALL ON TABLE public.api_rate_limits FROM PUBLIC, anon, authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.api_rate_limits TO boses_app;
+CREATE POLICY api_rate_limits_boses_app_access
+    ON public.api_rate_limits
+    FOR ALL
+    TO boses_app
+    USING (true)
+    WITH CHECK (true);
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.insights TO boses_app;
 REVOKE ALL ON TABLE public.portal_insights FROM PUBLIC, boses_app;
 GRANT SELECT, DELETE ON TABLE public.portal_insights TO boses_app;
@@ -1685,7 +1691,15 @@ GRANT SELECT, INSERT ON TABLE public.insight_messages TO boses_app;
 GRANT UPDATE (body, is_unsent) ON TABLE public.insight_messages TO boses_app;
 REVOKE ALL ON TABLE public.portal_insight_messages FROM PUBLIC, boses_app;
 GRANT SELECT ON TABLE public.portal_insight_messages TO boses_app;
+GRANT INSERT ON TABLE public.portal_insight_messages TO boses_app;
+GRANT UPDATE (body, is_unsent) ON TABLE public.portal_insight_messages TO boses_app;
 GRANT UPDATE (id) ON TABLE public.portal_insight_messages TO boses_app;
+CREATE POLICY portal_insight_messages_boses_app_access
+    ON public.portal_insight_messages
+    FOR ALL
+    TO boses_app
+    USING (true)
+    WITH CHECK (true);
 CREATE TABLE IF NOT EXISTS public.notifications (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     recipient_type TEXT NOT NULL CHECK (recipient_type IN ('member', 'officer')),

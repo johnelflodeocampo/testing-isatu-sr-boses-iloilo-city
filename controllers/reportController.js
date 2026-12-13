@@ -1,4 +1,5 @@
 const express = require('express');
+const { metric } = require('@vercel/functions');
 
 module.exports = function createController(dependencies) {
   const { path, crypto, appUrl, publicDirectory, privateDirectory, pool, reportModel, draftModel, sendPrivatePage, sendPrivateScript, normalizeEmail, getIdentityTag, isIdentityBanned, setSession, readSession, isAdminRole, validateAdminSession, requireSession, requirePageSession, requireBrowserRequest, handleDatabaseError, submissionLimiter, messageLimiter, sessionCookie } = dependencies;
@@ -14,6 +15,36 @@ module.exports = function createController(dependencies) {
       response.json({ insights: result.rows });
     } catch (error) {
       return handleDatabaseError(error, response);
+    }
+  });
+
+  router.get('/api/my/portal-insights', requireSession('member'), async (request, response) => {
+    const startedAt = performance.now();
+    let outcome = 'error';
+    try {
+      const result = await pool.query(
+        `SELECT i.id, i.tracking_id, i.identity_hash, 'feedback'::text AS report_type,
+                i.content, i.priority, i.is_anonymous, i.status, i.chat_enabled,
+                i.created_at, i.updated_at,
+                CASE
+                  WHEN i.is_anonymous THEN 'Anonymous'
+                  ELSE $2
+                END AS sender_label,
+                i.status_comment, i.status_comment_at,
+                'portal_insight'::text AS storage_type
+         FROM public.portal_insights AS i
+         WHERE i.identity_hash = $1
+         ORDER BY i.created_at DESC`,
+        [getIdentityTag(request.session.email), request.session.email],
+      );
+      outcome = 'success';
+      response.set('Cache-Control', 'no-store');
+      response.json({ insights: result.rows });
+    } catch (error) {
+      return handleDatabaseError(error, response);
+    } finally {
+      metric('boses.inbox.portal_insights.reads', 1, { outcome });
+      metric('boses.inbox.portal_insights.duration_ms', performance.now() - startedAt, { outcome });
     }
   });
 

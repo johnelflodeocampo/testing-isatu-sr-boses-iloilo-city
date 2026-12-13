@@ -40,6 +40,7 @@ function formatStatus(status) {
 }
 
 function reportTypeLabel(insight) {
+  if (insight.storage_type === 'portal_insight') return 'Portal Insight';
   return insight.report_type === 'concern' ? 'Concern' : 'Feedback';
 }
 
@@ -84,12 +85,42 @@ async function request(url, options = {}) {
 }
 
 function messagesPath(insight) {
-  const base = isOfficerRole() ? '/api/admin/insights' : '/api/my/insights';
-  return `${base}/${encodeURIComponent(insight.id)}/messages`;
+  const audience = isOfficerRole() ? 'admin' : 'my';
+  const resource = insight.storage_type === 'portal_insight' ? 'portal-insights' : 'insights';
+  return `/api/${audience}/${resource}/${encodeURIComponent(insight.id)}/messages`;
 }
 
 function messageMutationPath(insight, message) {
-  return `/api/insights/${encodeURIComponent(insight.id)}/messages/${encodeURIComponent(message.id)}`;
+  const resource = insight.storage_type === 'portal_insight' ? 'portal-insights' : 'insights';
+  return `/api/${resource}/${encodeURIComponent(insight.id)}/messages/${encodeURIComponent(message.id)}`;
+}
+
+async function loadInboxInsights() {
+  const audience = isOfficerRole() ? 'admin' : 'my';
+  const portalPath = isOfficerRole()
+    ? '/api/admin/portal-insights?listOnly=1'
+    : '/api/my/portal-insights';
+  const [reports, portalInsights] = await Promise.all([
+    request(`/api/${audience}/insights`),
+    request(portalPath),
+  ]);
+  if (!Array.isArray(reports.insights) || !Array.isArray(portalInsights.insights)) {
+    throw new Error('The server returned an invalid conversations list.');
+  }
+  return [
+    ...reports.insights.map((insight) => ({ ...insight, storage_type: insight.storage_type || 'insight' })),
+    ...portalInsights.insights,
+  ].sort((left, right) => new Date(right.created_at) - new Date(left.created_at));
+}
+
+function findRequestedInsight(search) {
+  const query = new URLSearchParams(search);
+  const reportId = query.get('report');
+  const source = query.get('source');
+  return reportId
+    ? insights.find((insight) => insight.id === reportId
+      && (!source || insight.storage_type === source)) || null
+    : null;
 }
 
 function messageActionButton(action, label, paths) {
@@ -198,8 +229,10 @@ function renderConversations() {
 
   conversationList.replaceChildren(...matchingInsights.map((insight) => {
     const link = element('a', `conversation-link${activeInsight?.id === insight.id ? ' is-active' : ''}`);
-    link.href = `/inbox?report=${encodeURIComponent(insight.id)}`;
+    const source = insight.storage_type === 'portal_insight' ? '&source=portal_insight' : '';
+    link.href = `/inbox?report=${encodeURIComponent(insight.id)}${source}`;
     link.dataset.reportId = insight.id;
+    link.dataset.source = insight.storage_type || 'insight';
     link.setAttribute('aria-current', activeInsight?.id === insight.id ? 'page' : 'false');
     const title = element('strong', '', insight.tracking_id);
     const status = element('span', `status-pill ${statusClass(insight.status)}`, formatStatus(insight.status));
@@ -332,9 +365,7 @@ async function refreshConversations() {
   if (!role || refreshingConversations) return;
   refreshingConversations = true;
   try {
-    const endpoint = isOfficerRole() ? '/api/admin/insights' : '/api/my/insights';
-    const result = await request(endpoint);
-    insights = result.insights;
+    insights = await loadInboxInsights();
     if (activeInsight) {
       activeInsight = insights.find((insight) => insight.id === activeInsight.id) || null;
     }
@@ -471,7 +502,8 @@ conversationList.addEventListener('click', (event) => {
   if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   const link = event.target.closest('.conversation-link');
   if (!link || !conversationList.contains(link)) return;
-  const insight = insights.find((item) => item.id === link.dataset.reportId);
+  const insight = insights.find((item) => item.id === link.dataset.reportId
+    && item.storage_type === link.dataset.source);
   if (!insight) return;
 
   event.preventDefault();
@@ -488,9 +520,7 @@ conversationList.addEventListener('click', (event) => {
 
 window.addEventListener('popstate', () => {
   const requestedId = new URLSearchParams(window.location.search).get('report');
-  const insight = requestedId
-    ? insights.find((item) => item.id === requestedId) || null
-    : insights[0] || null;
+  const insight = findRequestedInsight(window.location.search) || (!requestedId ? insights[0] : null);
   if (insight && insight.id !== activeInsight?.id) {
     selectInsight(insight, { showOnMobile: Boolean(requestedId) });
   } else {
@@ -602,13 +632,9 @@ async function initialize() {
         document.querySelector(`#${id}`).hidden = true;
       }
     }
-    const endpoint = officerSession ? '/api/admin/insights' : '/api/my/insights';
-    const result = await request(endpoint);
-    insights = result.insights;
+    insights = await loadInboxInsights();
     const requestedId = new URLSearchParams(window.location.search).get('report');
-    activeInsight = requestedId
-      ? insights.find((insight) => insight.id === requestedId) || null
-      : insights[0] || null;
+    activeInsight = findRequestedInsight(window.location.search) || (!requestedId ? insights[0] : null);
     renderConversations();
     if (activeInsight) selectInsight(activeInsight, { showOnMobile: Boolean(requestedId) });
     else if (requestedId) {

@@ -37,6 +37,27 @@ module.exports = function createController(dependencies) {
       }));
     }
   };
+  const notifyOfficersForPortalInsight = async (reportId, event) => {
+    try {
+      const report = await pool.query(
+        'SELECT tracking_id FROM public.portal_insights WHERE id = $1',
+        [reportId],
+      );
+      if (!report.rowCount) return;
+      await notifyOfficersByEmail({
+        event,
+        reportType: 'feedback',
+        trackingId: report.rows[0].tracking_id,
+      });
+    } catch (error) {
+      console.error(JSON.stringify({
+        event: 'gas_email_notification_metadata_failed',
+        notificationType: event,
+        reportId,
+        error: error.message,
+      }));
+    }
+  };
   const normalizeOfficerName = (value) => {
     if (typeof value !== 'string') return null;
     const name = value.trim();
@@ -409,6 +430,132 @@ module.exports = function createController(dependencies) {
           ],
         );
         await notifyOfficersForReport(id, 'new_message');
+        response.status(201).json({ message: result.rows[0] });
+      } catch (error) {
+        return handleDatabaseError(error, response);
+      }
+    },
+  );
+
+  router.get(
+    '/api/my/portal-insights/:id/messages',
+    requireSession('member'),
+    async (request, response) => {
+      const { id } = request.params;
+      if (!/^[0-9a-f-]{36}$/i.test(id)) {
+        return response.status(400).json({ error: 'Invalid report ID.' });
+      }
+      try {
+        const result = await pool.query(
+          `SELECT i.id AS insight_id, i.chat_enabled, i.status, i.is_anonymous,
+                  m.id AS message_id, m.sender_role, m.body, m.is_unsent, m.created_at,
+                  (m.sender_role = 'member' AND NOT m.is_unsent) AS can_manage,
+                  CASE
+                    WHEN m.sender_role = 'officer'
+                      THEN COALESCE(NULLIF(sender_admin.name, ''), NULLIF(split_part(m.sender_email, '@', 1), ''), 'Officer')
+                    WHEN i.is_anonymous THEN 'Anonymous'
+                    ELSE COALESCE(NULLIF(split_part(m.sender_email, '@', 1), ''), split_part($3, '@', 1), 'Submitter')
+                  END AS sender_name
+           FROM public.portal_insights AS i
+           LEFT JOIN public.portal_insight_messages AS m ON m.portal_insight_id = i.id
+           LEFT JOIN public.admins AS sender_admin ON sender_admin.email = m.sender_email
+           WHERE i.id = $1 AND i.identity_hash = $2
+           ORDER BY m.created_at ASC NULLS FIRST, m.id ASC`,
+          [id, getIdentityTag(request.session.email), request.session.email],
+        );
+        if (result.rowCount === 0) {
+          return response.status(404).json({ error: 'Report not found.' });
+        }
+        const report = result.rows[0];
+        response.set('Cache-Control', 'no-store');
+        response.json({
+          messages: result.rows
+            .filter((row) => row.message_id)
+            .map(({ message_id, sender_role, body, is_unsent, created_at, sender_name, can_manage }) => ({
+              id: message_id,
+              sender_role,
+              body,
+              is_unsent,
+              created_at,
+              sender_name,
+              can_manage,
+            })),
+          chatEnabled: report.chat_enabled && report.status !== 'archived',
+          isAnonymous: report.is_anonymous,
+        });
+      } catch (error) {
+        return handleDatabaseError(error, response);
+      }
+    },
+  );
+
+  router.post(
+    '/api/my/portal-insights/:id/messages',
+    requireSession('member'),
+    requireBrowserRequest,
+    messageLimiter,
+    async (request, response) => {
+      const { id } = request.params;
+      const body = typeof request.body?.body === 'string' ? request.body.body.trim() : '';
+      if (!/^[0-9a-f-]{36}$/i.test(id)) {
+        return response.status(400).json({ error: 'Invalid report ID.' });
+      }
+      if (body.length < 1 || body.length > 2000) {
+        return response.status(400).json({ error: 'Messages must be 1–2,000 characters.' });
+      }
+      try {
+        const identityTag = getIdentityTag(request.session.email);
+        const result = await pool.query(
+          `INSERT INTO public.portal_insight_messages (portal_insight_id, sender_role, sender_email, body)
+           SELECT i.id, 'member',
+                  CASE WHEN i.is_anonymous THEN NULL ELSE split_part($3, '@', 1) END,
+                  $4
+           FROM public.portal_insights AS i
+           WHERE i.id = $1 AND i.identity_hash = $2 AND i.chat_enabled = TRUE
+             AND i.status <> 'archived'
+             AND NOT EXISTS (
+               SELECT 1 FROM public.restricted_message_identities AS r
+               WHERE r.identity_hash = i.identity_hash
+             )
+           RETURNING id, sender_role, body, created_at`,
+          [id, identityTag, request.session.email, body],
+        );
+        if (result.rowCount === 0) {
+          const report = await pool.query(
+            `SELECT i.chat_enabled, i.status,
+                    EXISTS (
+                      SELECT 1 FROM public.restricted_message_identities AS r
+                      WHERE r.identity_hash = i.identity_hash
+                    ) AS message_restricted
+             FROM public.portal_insights AS i
+             WHERE i.id = $1 AND i.identity_hash = $2`,
+            [id, identityTag],
+          );
+          if (report.rowCount > 0 && report.rows[0].message_restricted) {
+            return response.status(403).json({ error: 'Messaging has been restricted for this sender.' });
+          }
+          if (report.rowCount > 0 && report.rows[0].status === 'archived') {
+            return response.status(403).json({ error: 'Messaging is disabled for archived reports.' });
+          }
+          if (report.rowCount > 0 && !report.rows[0].chat_enabled) {
+            return response.status(403).json({ error: 'Messaging is disabled for this report.' });
+          }
+          return response.status(404).json({ error: 'Report not found.' });
+        }
+        await pool.query(
+          `INSERT INTO public.notifications
+           (recipient_type, recipient_key, portal_insight_id, kind, title, body, link)
+           VALUES ('officer', 'all_officers', $1, 'new_message',
+                   'New Portal Insight message',
+                   $2,
+                   $3)`,
+          [
+            id,
+            'A student sent a new message in a Portal Insight conversation.',
+            `/inbox?report=${encodeURIComponent(id)}&source=portal_insight`,
+          ],
+        );
+        await notifyOfficersForPortalInsight(id, 'new_message');
         response.status(201).json({ message: result.rows[0] });
       } catch (error) {
         return handleDatabaseError(error, response);
@@ -1315,6 +1462,202 @@ module.exports = function createController(dependencies) {
            );
          }
         response.status(201).json({ message: result.rows[0] });
+      } catch (error) {
+        return handleDatabaseError(error, response);
+      }
+    },
+  );
+
+  router.get(
+    '/api/admin/portal-insights/:id/messages',
+    requireSession('officer'),
+    async (request, response) => {
+      const { id } = request.params;
+      if (!/^[0-9a-f-]{36}$/i.test(id)) {
+        return response.status(400).json({ error: 'Invalid report ID.' });
+      }
+      try {
+        const result = await pool.query(
+          `SELECT i.id AS insight_id, i.chat_enabled, i.status, i.is_anonymous,
+                  m.id AS message_id, m.sender_role, m.body, m.is_unsent, m.created_at,
+                  (m.sender_role = 'officer' AND m.sender_email = $2 AND NOT m.is_unsent) AS can_manage,
+                  CASE
+                    WHEN m.sender_role = 'officer'
+                      THEN COALESCE(NULLIF(sender_admin.name, ''), NULLIF(split_part(m.sender_email, '@', 1), ''), 'Officer')
+                    WHEN m.sender_role = 'member' AND i.is_anonymous THEN 'Anonymous'
+                    WHEN m.sender_role = 'member'
+                      THEN COALESCE(NULLIF(split_part(m.sender_email, '@', 1), ''), 'Submitter')
+                  END AS sender_name
+           FROM public.portal_insights AS i
+           LEFT JOIN public.portal_insight_messages AS m ON m.portal_insight_id = i.id
+           LEFT JOIN public.admins AS sender_admin ON sender_admin.email = m.sender_email
+           WHERE i.id = $1
+           ORDER BY m.created_at ASC NULLS FIRST, m.id ASC`,
+          [id, request.session.email],
+        );
+        if (result.rowCount === 0) {
+          return response.status(404).json({ error: 'Report not found.' });
+        }
+        const report = result.rows[0];
+        response.set('Cache-Control', 'no-store');
+        response.json({
+          messages: result.rows
+            .filter((row) => row.message_id)
+            .map(({ message_id, sender_role, body, is_unsent, created_at, sender_name, can_manage }) => ({
+              id: message_id,
+              sender_role,
+              body,
+              is_unsent,
+              created_at,
+              sender_name,
+              can_manage,
+            })),
+          chatEnabled: report.chat_enabled && report.status !== 'archived',
+          isAnonymous: report.is_anonymous,
+        });
+      } catch (error) {
+        return handleDatabaseError(error, response);
+      }
+    },
+  );
+
+  router.post(
+    '/api/admin/portal-insights/:id/messages',
+    requireSession('officer'),
+    requireBrowserRequest,
+    messageLimiter,
+    async (request, response) => {
+      const { id } = request.params;
+      const body = typeof request.body?.body === 'string' ? request.body.body.trim() : '';
+      if (!/^[0-9a-f-]{36}$/i.test(id)) {
+        return response.status(400).json({ error: 'Invalid report ID.' });
+      }
+      if (body.length < 1 || body.length > 2000) {
+        return response.status(400).json({ error: 'Messages must be 1–2,000 characters.' });
+      }
+      try {
+        const result = await pool.query(
+          `INSERT INTO public.portal_insight_messages (portal_insight_id, sender_role, sender_email, body)
+           SELECT i.id, 'officer', $3, $2
+           FROM public.portal_insights AS i
+           WHERE i.id = $1 AND i.chat_enabled = TRUE AND i.status <> 'archived'
+           RETURNING id, sender_role, body, created_at`,
+          [id, body, request.session.email],
+        );
+        if (result.rowCount === 0) {
+          const report = await pool.query(
+            `SELECT chat_enabled, status
+             FROM public.portal_insights
+             WHERE id = $1`,
+            [id],
+          );
+          if (report.rowCount > 0 && report.rows[0].status === 'archived') {
+            return response.status(403).json({ error: 'Messaging is disabled for archived reports.' });
+          }
+          if (report.rowCount > 0 && !report.rows[0].chat_enabled) {
+            return response.status(403).json({ error: 'Messaging is disabled for this report.' });
+          }
+          return response.status(404).json({ error: 'Report not found.' });
+        }
+        const identity = await pool.query(
+          `SELECT identity_hash, tracking_id
+           FROM public.portal_insights
+           WHERE id = $1`,
+          [id],
+        );
+        if (identity.rowCount > 0) {
+          await pool.query(
+            `INSERT INTO public.notifications
+             (recipient_type, recipient_key, portal_insight_id, kind, title, body, link)
+             VALUES ('member', $1, $2, 'new_message',
+                     'New officer message',
+                     $3,
+                     $4)`,
+            [
+              identity.rows[0].identity_hash,
+              id,
+              `The officer team sent a message about ${identity.rows[0].tracking_id}.`,
+              `/inbox?report=${encodeURIComponent(id)}&source=portal_insight`,
+            ],
+          );
+        }
+        response.status(201).json({ message: result.rows[0] });
+      } catch (error) {
+        return handleDatabaseError(error, response);
+      }
+    },
+  );
+
+  router.patch(
+    '/api/portal-insights/:id/messages/:messageId',
+    requireSession(),
+    requireBrowserRequest,
+    messageLimiter,
+    async (request, response) => {
+      const { id, messageId } = request.params;
+      const body = typeof request.body?.body === 'string' ? request.body.body.trim() : '';
+      if (!/^[0-9a-f-]{36}$/i.test(id) || !/^[0-9a-f-]{36}$/i.test(messageId)) {
+        return response.status(400).json({ error: 'Invalid report or message ID.' });
+      }
+      if (body.length < 1 || body.length > 2000) {
+        return response.status(400).json({ error: 'Messages must be 1–2,000 characters.' });
+      }
+
+      const officer = isAdminRole(request.session.role);
+      const owner = officer ? request.session.email : getIdentityTag(request.session.email);
+      const ownership = officer
+        ? `m.sender_role = 'officer' AND m.sender_email = $4`
+        : `m.sender_role = 'member' AND i.identity_hash = $4`;
+      try {
+        const result = await pool.query(
+          `UPDATE public.portal_insight_messages AS m
+           SET body = $1
+           FROM public.portal_insights AS i
+           WHERE m.id = $2 AND i.id = $3 AND m.portal_insight_id = i.id AND NOT m.is_unsent
+             AND ${ownership}
+           RETURNING m.id, m.body, m.created_at`,
+          [body, messageId, id, owner],
+        );
+        if (result.rowCount === 0) {
+          return response.status(404).json({ error: 'Message not found or you cannot edit it.' });
+        }
+        response.json({ message: result.rows[0] });
+      } catch (error) {
+        return handleDatabaseError(error, response);
+      }
+    },
+  );
+
+  router.delete(
+    '/api/portal-insights/:id/messages/:messageId',
+    requireSession(),
+    requireBrowserRequest,
+    messageLimiter,
+    async (request, response) => {
+      const { id, messageId } = request.params;
+      if (!/^[0-9a-f-]{36}$/i.test(id) || !/^[0-9a-f-]{36}$/i.test(messageId)) {
+        return response.status(400).json({ error: 'Invalid report or message ID.' });
+      }
+
+      const officer = isAdminRole(request.session.role);
+      const owner = officer ? request.session.email : getIdentityTag(request.session.email);
+      const ownership = officer
+        ? `m.sender_role = 'officer' AND m.sender_email = $3`
+        : `m.sender_role = 'member' AND i.identity_hash = $3`;
+      try {
+        const result = await pool.query(
+          `UPDATE public.portal_insight_messages AS m
+           SET body = 'This message was unsent', is_unsent = TRUE
+           FROM public.portal_insights AS i
+           WHERE m.id = $1 AND i.id = $2 AND m.portal_insight_id = i.id AND NOT m.is_unsent
+             AND ${ownership}
+           RETURNING m.id`,
+          [messageId, id, owner],
+        );
+        if (result.rowCount === 0) {
+          return response.status(404).json({ error: 'Message not found or you cannot unsend it.' });
+        }
+        response.json({ unsent: true, messageId: result.rows[0].id });
       } catch (error) {
         return handleDatabaseError(error, response);
       }
